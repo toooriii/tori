@@ -1,320 +1,286 @@
 # Trip Service
 
-HTTP-микросервис поездок на Go. Принимает запросы по OpenAPI-контракту
-`contracts/openapi/trip-service.openapi.yaml`, хранит данные в PostgreSQL,
-поддерживает идемпотентность `POST /api/v1/trips` по заголовку `Idempotency-Key`.
+Микросервис управления поездками на Go с поддержкой HTTP, gRPC и асинхронного взаимодействия через Kafka.
+
+Сервис позволяет создавать и завершать поездки, сохранять координаты водителей, запрашивать координаты через Push Service, публиковать события завершения поездок и обрабатывать команды создания поездок из брокера.
 
 ## Требования
 
-- Go **1.26+**
-- Docker (для локального окружения)
-- `tripgoctl` (утилита курса) — поднимает PostgreSQL
-- `psql` — опционально, для отладки БД
-- `golangci-lint` — опционально, для линта
+- Go 1.26+
+- Docker
+- `tripgoctl` — утилита для запуска локального окружения
+- `protoc` — генерация Protobuf-контрактов
+- `grpcurl` — проверка gRPC API
+- `golangci-lint` — проверка качества кода
+- `psql` — опционально, для работы с PostgreSQL
 
 ## Быстрый старт
 
 ```bash
-# 1) поднять окружение (PostgreSQL в Docker)
-tripgoctl cluster start
 tripgoctl environment start
 tripgoctl connect
 
-# 2) накатить миграции
+make generate
 make migrate
-
-# 3) запустить сервис
 make run
-
-# 4) проверить готовность
-curl -sS localhost:8080/health | jq
-curl -sS localhost:8080/ready  | jq
 ```
 
-## Переменные окружения
+Команда `tripgoctl connect` создаёт или обновляет файл `.env` с параметрами подключения к компонентам окружения.
 
-Все параметры читаются из env. Значения по умолчанию — в `.env.example`.
-Реальный `.env` генерируется `tripgoctl` и **не коммитится**.
-
-### Сервер
-
-| Переменная | Описание |
-|------------|----------|
-| `HTTP_ADDR`  | Адрес и порт HTTP-сервера |
-| `LOG_LEVEL`  | Уровень логирования (`debug`, `info`, `warn`, `error`) |
-| `SHUTDOWN_TIMEOUT`  | Таймаут graceful shutdown |
-| `HTTP_READ_TIMEOUT`  | `http.Server.ReadTimeout` |
-| `HTTP_READ_HEADER_TIMEOUT` | `http.Server.ReadHeaderTimeout` |
-| `HTTP_WRITE_TIMEOUT` | `http.Server.WriteTimeout` |
-| `HTTP_IDLE_TIMEOUT` | `http.Server.IdleTimeout` |
-
-### PostgreSQL
-
-| Переменная | Описание |
-|------------|----------|
-| `DATABASE_URL`| Строка подключения  |
-| `DATABASE_MAX_CONNS` | Максимум соединений в пуле |
-| `DATABASE_MIN_CONNS` | Минимум соединений в пуле |
-| `DATABASE_MAX_CONN_LIFETIME` | Время жизни соединения |
-| `DATABASE_CONNECT_TIMEOUT` | Таймаут подключения |
-| `DATABASE_QUERY_TIMEOUT` | Таймаут запроса |
-
-
-## API
-
-Источник — `contracts/openapi/trip-service.openapi.yaml`. Реализованы:
-
-| Метод | Путь | Ответы |
-|-------|------|--------|
-| `POST` | `/api/v1/trips` | 201, 400, 409, 500 |
-| `GET` | `/api/v1/trips/{tripId}` | 200, 400, 404, 500 |
-| `POST` | `/api/v1/trips/{tripId}/finish` | 200, 400, 404, 409, 500 |
-| `GET` | `/health` | 200 |
-| `GET` | `/ready` | 200, 503 |
-
-Ошибки отдаются в `application/problem+json` (RFC 9457) с расширением `code`.
-
-### Примеры
+Проверка работоспособности:
 
 ```bash
-# создание
-curl -sS -X POST localhost:8080/api/v1/trips \
-  -H 'content-type: application/json' \
-  -d '{"user_id":"5cb72c04-7650-45c9-a79b-bcdba0631e0c",
-       "driver_id":"8860b315-ec86-42eb-a17c-7c163d721ff5",
-       "start_point":{"latitude":59.9398,"longitude":30.3146},
-       "end_point":{"latitude":59.9290,"longitude":30.3626},
-       "price":1450}'
+curl -sS localhost:8080/health
+curl -sS localhost:8080/ready
 
-# получение
-curl -sS localhost:8080/api/v1/trips/$TRIP_ID | jq
-
-# завершение
-curl -sS -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish | jq
+grpcurl -plaintext localhost:9091 list
 ```
 
-## Makefile
+HTTP-сервер работает на порту `8080`, gRPC-сервер — на порту `9091`.
 
-| Цель | Что делает |
-|------|------------|
-| `make generate` | Генерирует `internal/generated/api.gen.go` из OpenAPI |
-| `make migrate` | Накатывает миграции |
-| `make migrate-down` | Откатывает последнюю миграцию |
-| `make migrate-status` | Показывает статус миграций |
-| `make run` | Запускает сервис |
-| `make build` | Собирает бинарник в `bin/trip-service` |
-| `make lint` | Запускает `golangci-lint` |
+## Архитектура
 
-## Решения
+Сервис разделён на несколько слоёв:
 
-### Уровень изоляции — `READ COMMITTED`
+- `internal/domain` — доменные модели и бизнес-правила.
+- `internal/usecase` — сценарии использования.
+- `internal/http` — HTTP-транспорт.
+- `internal/grpc` — gRPC-транспорт, конвертация Protobuf и interceptor'ы.
+- `internal/repository` — работа с PostgreSQL.
+- `internal/gateway/push` — gRPC-клиент Push Service.
+- `internal/infra/kafka` — Producer, Consumer и DLQ.
+- `internal/consumer/tripcommands` — обработка входящих команд.
+- `internal/worker/positions` — фоновый опрос устаревших поездок.
+- `internal/stream/positions` — управление потоковыми подписками.
+- `internal/container` — сборка зависимостей.
 
-По умолчанию PostgreSQL использует `READ COMMITTED`. Корректность
-бизнес-правил держится **не изоляцией**, а явными механизмами:
+HTTP и gRPC используют общие usecase. Бизнес-логика не дублируется между транспортами.
 
-- запрет двух активных поездок — **частичным уникальным индексом**;
-- двойное завершение — **условным `UPDATE`** с проверкой статуса в `WHERE`.
+## gRPC API
 
-Почему не `SERIALIZABLE`: он дал бы нам сериализационные ошибки `40001`
-под нагрузкой и требовал бы retry-логики. Наши ограничения уже
-обеспечиваются индексами и условными апдейтами, поэтому более строгий
-уровень не нужен.
+Контракт сервиса находится в `contracts/proto/trip/v1/trip_service.proto`.
 
-### Менеджер транзакций
+| Метод              | Назначение                          |
+|--------------------|-------------------------------------|
+| CreateTrip         | Создание поездки                    |
+| GetTrip            | Получение информации о поездке      |
+| FinishTrip         | Завершение поездки                  |
+| AddPosition        | Сохранение координаты               |
+| ListPositions      | Получение списка координат          |
+| WatchTripPositions | Потоковое получение новых координат |
 
-Интерфейс:
+На сервере включены health check, reflection, interceptor'ы логирования, восстановления после паники, трассировки и сбора метрик.
 
-```go
-type TxManager interface {
-    Do(ctx context.Context, fn func(ctx context.Context) error) error
-}
+### Маппинг ошибок
+
+| Доменная ошибка        | gRPC-код            |
+|------------------------|---------------------|
+| ValidationError        | INVALID_ARGUMENT    |
+| ErrTripNotFound        | NOT_FOUND           |
+| ErrTripCompleted       | FAILED_PRECONDITION |
+| ErrDriverBusy          | ALREADY_EXISTS      |
+| ErrIdempotencyConflict | ALREADY_EXISTS      |
+| Остальные ошибки       | INTERNAL            |
+
+Маппинг ошибок централизован в `internal/grpc/domainerror`.
+
+## Push Service и фоновые воркеры
+
+Начиная с ЛР4 взаимодействие с Push Service осуществляется через gRPC вместо HTTP.
+
+Соединение создаётся при запуске сервиса и переиспользуется. Каждый вызов ограничен таймаутом `PUSH_REQUEST_TIMEOUT`. Ошибки `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED` различаются в логах и метриках.
+
+Интерфейс отправки пушей сохранён, бизнес-логика фонового опроса не изменена.
+
+Схема работы:
+
+```text
+Scanner → Queue → Worker Pool → Push Service (gRPC)
+             ↑
+       Cancel on position
 ```
 
-Реализация (`internal/txmanager`):
+Сканер периодически выбирает устаревшие активные поездки. Задачи помещаются в ограниченную очередь с дедупликацией и обрабатываются пулом воркеров.
 
-1. `Do` открывает транзакцию через `pool.BeginTx`, кладёт её в `context`
-   под приватным ключом и вызывает `fn` с обогащённым контекстом.
-2. `fn` вернула `nil` → `COMMIT`; вернула ошибку или панику → `ROLLBACK`
-   и проброс наружу. Паника обрабатывается через `defer` + `recover`.
-3. Вложенный `Do` внутри `Do` **переиспользует ту же транзакцию**: если в
-   контексте уже лежит `pgx.Tx`, новый `Begin` не открывается.
-4. Уровень изоляции задаётся один раз при старте сервиса
-   (`txmanager.New(pool, pgx.ReadCommitted)`).
+При поступлении свежей координаты ожидающая задача отменяется. Поддерживаются пакетное чтение поездок и приоритетная очередь.
 
-Репозитории не принимают транзакцию аргументом. Они достают исполнителя из
-контекста через `Manager.Querier(ctx)`:
+## Kafka
 
-```go
-func (m *Manager) Querier(ctx context.Context) Querier {
-    if tx, ok := ctx.Value(ctxKey{}).(pgx.Tx); ok {
-        return tx   // есть транзакция — работаем через неё
-    }
-    return m.pool   // нет — работаем через пул
-}
-```
+В ЛР4 добавлено асинхронное взаимодействие через Kafka (Redpanda).
 
-Если репозиторий вызван вне `Do`, он работает через пул (без транзакции).
-Бизнес-код не знает про `pgx`, `BEGIN`, `COMMIT`, `ROLLBACK`.
+### Топики
 
-### Запрет двух активных поездок
+| Топик                | Назначение                 | Ключ          |
+|----------------------|----------------------------|---------------|
+| trip.events.v1       | События завершения поездок | trip_id       |
+| trip.commands.v1     | Команды создания поездок   | driver_id     |
+| trip.commands.v1.dlq | Необработанные команды     | Исходный ключ |
 
-Частичный уникальный индекс в `trips`:
+### Producer
 
-```sql
-CREATE UNIQUE INDEX trips_driver_active_uidx
-    ON trips (driver_id)
-    WHERE status = 'active';
-```
+После успешного завершения транзакции PostgreSQL публикуется событие `trip.completed` в формате JSON.
 
-При гонке второй `INSERT` получает `23505`, репозиторий по имени
-индекса (`trips_driver_active_uidx`) превращает ошибку в `ErrDriverBusy`,
-хендлер — в `409 driver_busy`.
+Событие содержит:
 
-Завершение поездки **автоматически** освобождает водителя: строка
-перестаёт попадать под `WHERE status = 'active'`, и следующий `INSERT`
-для того же водителя проходит.
+- `event_id`
+- `event_type`
+- `trip_id`
+- `user_id`
+- `driver_id`
+- `price`
+- `started_at`
+- `finished_at`
+- `occurred_at`
 
-Проверка `SELECT` перед `INSERT` не годится: два параллельных запроса
-пройдут проверку раньше, чем любой из них вставит строку. Уникальный
-индекс сериализует вставки на уровне БД.
+Заголовки сообщения: `event_type`, `event_id`, `content-type` и контекст трассировки `traceparent`.
 
-### Защита от двойного finish
+Ключом является `trip_id`, что обеспечивает попадание событий одной поездки в одну партицию при неизменном числе партиций.
 
-Условный `UPDATE`:
+### Consumer
 
-```sql
-UPDATE trips
-SET status = 'completed', finished_at = $1, updated_at = $1
-WHERE id = $2 AND status = 'active'
-RETURNING ...
-```
+Consumer входит в группу `trip-service` и обрабатывает команды создания поездок.
 
-Второй параллельный `UPDATE` ждёт блокировку строки, после коммита
-первого перепроверяет `WHERE`, не находит активной строки и затрагивает
-**0 строк**. Тогда дополнительным `SELECT` различаем случаи:
+Ключом команды является `driver_id`, благодаря чему команды одного водителя направляются в одну партицию при неизменном числе партиций.
 
-- поездки нет → `404 trip_not_found`;
-- поездка уже завершена → `409 trip_completed`.
+Разные партиции обрабатываются параллельно, сообщения внутри каждой партиции — последовательно.
 
-`finished_at` не перезаписывается.
-
-### Идемпотентность `POST /api/v1/trips`
-
-Поддерживается заголовок `Idempotency-Key` (UUID, генерирует клиент).
-
-| Запрос | Ответ |
-|--------|-------|
-| Первый с ключом | `201`, поездка создана |
-| Повтор с тем же ключом и телом | `200`, та же поездка |
-| Тот же ключ, другое тело | `409 idempotency_conflict` |
-| Без заголовка | как обычно, `201` |
-
-**Хранение.** Ключи лежат в таблице `idempotency_keys`:
-
-```sql
-CREATE TABLE idempotency_keys (
-    key          UUID PRIMARY KEY,
-    request_hash TEXT NOT NULL,
-    trip_id      UUID NOT NULL REFERENCES trips(id) ON DELETE CASCADE
-                 DEFERRABLE INITIALLY DEFERRED,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
-
-**Срок жизни ключа — 24 часа.** Записи старше удаляются SQL-очисткой
-(фоновая задача, если запущена, или ручной запрос).
-
-**Сравнение тела.** Считается SHA-256 от канонизированного JSON
-(`json.Unmarshal` → `json.Marshal map[string]any`). Порядок ключей и
-пробелы не влияют на хеш. При совпадении хеша возвращается существующая
-поездка; при несовпадении — `409 idempotency_conflict`.
-
-**Порядок операций.** Всё в одной транзакции:
-
-1. `INSERT INTO idempotency_keys` (ключ + хеш + `trip_id`).
-2. `INSERT INTO trips`.
-3. `INSERT INTO trip_status_history`.
-
-Внешний ключ `trip_id` объявлен как `DEFERRABLE INITIALLY DEFERRED`:
-проверка ссылочной целостности откладывается до `COMMIT`, поэтому ключ
-можно вставить раньше поездки.
-
-**Гонка.** Два параллельных запроса с одним ключом:
-
-- первый вставляет ключ и создаёт поездку;
-- второй блокируется на уникальном индексе `PRIMARY KEY` до коммита
-  первого, затем получает `23505` → `ErrKeyAlreadyExists`;
-- транзакция второго откатывается, а ключ читается **в новой транзакции**
-  (вне упавшей) — так избегаем ошибки `25P02 current transaction is aborted`;
-- если хеш совпал — возвращаем поездку первого с кодом `200`.
-
-Итог: одна поездка, ни одного дубля.
-
-## Проверка
-
-### Гонка create — 20 параллельных на одного водителя
-
-```bash
-DRIVER=$(cat /proc/sys/kernel/random/uuid)
-cat > /tmp/trip_race.json <<EOF
-{"user_id":"5cb72c04-7650-45c9-a79b-bcdba0631e0c",
- "driver_id":"$DRIVER",
- "start_point":{"latitude":59.9398,"longitude":30.3146},
- "end_point":{"latitude":59.9290,"longitude":30.3626},
- "price":1450}
-EOF
-
-seq 20 | xargs -P20 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
-  -X POST localhost:8080/api/v1/trips \
-  -H 'content-type: application/json' -d @/tmp/trip_race.json \
-  | sort | uniq -c
-```
-
-Ожидаешь: `1×201 + 19×409`.
-
-### Гонка finish — 2 параллельных
-
-```bash
-TRIP_ID=$(curl -sS -X POST localhost:8080/api/v1/trips \
-  -H 'content-type: application/json' \
-  -d '{"user_id":"5cb72c04-7650-45c9-a79b-bcdba0631e0c","driver_id":"'$(cat /proc/sys/kernel/random/uuid)'","start_point":{"latitude":1,"longitude":1},"end_point":{"latitude":2,"longitude":2},"price":100}' \
-  | jq -r .id)
-
-( curl -s -o /dev/null -w 'A:%{http_code}\n' -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish & \
-  curl -s -o /dev/null -w 'B:%{http_code}\n' -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish & \
-  wait )
-```
-
-Ожидаешь: один `200`, один `409`.
+Используется модель доставки at-least-once с ручным подтверждением оффсетов.
 
 ### Идемпотентность
 
+Для защиты от повторной обработки используется таблица `processed_commands` (Inbox).
+
+Сохранение `command_id` и создание поездки выполняются в одной транзакции PostgreSQL.
+
+При повторной доставке команды новая поездка не создаётся, а оффсет подтверждается.
+
+### Обработка ошибок и DLQ
+
+| Результат                    | Действие                          |
+|------------------------------|-----------------------------------|
+| Успешная обработка           | Создание поездки и коммит оффсета |
+| Повторный command_id         | Коммит без создания поездки       |
+| Некорректный JSON или данные | Отправка в DLQ                    |
+| Водитель уже занят           | Отправка в DLQ                    |
+| Ошибка обработки или БД      | Отправка в DLQ                    |
+
+При отправке в DLQ сохраняются исходные ключ, тело и заголовки сообщения. Дополнительно записываются:
+
+- `dlq.reason`
+- `dlq.error`
+- `dlq.original_topic`
+- `dlq.original_partition`
+- `dlq.original_offset`
+- `dlq.occurred_at`
+
+Оффсет подтверждается только после успешной обработки, обнаружения дубликата или успешной публикации в DLQ.
+
+### Возможная потеря событий
+
+Между коммитом транзакции PostgreSQL и публикацией события в Kafka существует окно возможной потери события.
+
+Если сервис завершится в этот момент или публикация окажется неуспешной, поездка останется завершённой, но событие может не попасть в брокер.
+
+Ошибка публикации фиксируется в логах и метриках, не отменяя завершение поездки.
+
+Для устранения этого ограничения в дальнейшем можно использовать Transactional Outbox.
+
+## Дополнительные задания
+
+### Сквозная трассировка
+
+Реализована передача контекста W3C TraceContext через gRPC metadata и заголовки Kafka.
+
+Producer создаёт спан `publish` и передаёт контекст в сообщение. Consumer извлекает контекст и создаёт дочерний спан `consume`.
+
+Это позволяет объединять операции публикации, обработки сообщений и обращения к PostgreSQL в одном трейсе Jaeger.
+
+Для демонстрации сквозной трассировки контекст опубликованного события передаётся в тестовую команду через заголовок `traceparent`.
+
+### WatchTripPositions
+
+Реализован server-streaming метод для получения новых координат поездки в реальном времени.
+
+- Несколько клиентов могут одновременно подписываться на одну поездку.
+- Координаты отправляются подписчикам после сохранения в БД.
+- Каждый подписчик имеет отдельный буфер на 32 сообщения.
+- При переполнении буфера подписка удаляется с ошибкой `RESOURCE_EXHAUSTED`.
+- При завершении поездки или остановке сервиса подписки закрываются.
+
+## Переменные окружения
+
+Основные параметры задаются в `.env`.
+
+| Переменная              | Значение по умолчанию  |
+|-------------------------|------------------------|
+| DATABASE_URL            | Генерируется tripgoctl |
+| GRPC_ADDR               | :9091                  |
+| PUSH_GRPC_ADDR          | Генерируется tripgoctl |
+| PUSH_REQUEST_TIMEOUT    | 1s                     |
+| BROKER_BROKERS          | Генерируется tripgoctl |
+| TRIP_EVENTS_TOPIC       | trip.events.v1         |
+| TRIP_COMMANDS_TOPIC     | trip.commands.v1       |
+| TRIP_COMMANDS_DLQ_TOPIC | trip.commands.v1.dlq   |
+| CONSUMER_GROUP          | trip-service           |
+| POSITION_CHECK_INTERVAL | 30s                    |
+| POSITION_STALE_AFTER    | 60s                    |
+| POSITION_WORKERS        | 4                      |
+| POSITION_QUEUE_SIZE     | 100                    |
+| POSITION_BATCH_SIZE     | 100                    |
+| POSITION_PRIORITY_QUEUE | false                  |
+
+## Observability
+
+Для наблюдаемости используются OpenTelemetry, Prometheus, Grafana и Jaeger.
+
+Основные метрики ЛР4:
+
+| Метрика                    | Назначение                          |
+|----------------------------|-------------------------------------|
+| rpc.server.duration        | Длительность входящих gRPC-вызовов  |
+| rpc.client.duration        | Длительность исходящих gRPC-вызовов |
+| messaging.publish.duration | Длительность публикации в Kafka     |
+| tripgo.events.published    | Результаты публикации событий       |
+| tripgo.commands.consumed   | Результаты обработки команд         |
+| tripgo.consumer.lag        | Отставание Consumer                 |
+
+Поддерживаются метрики HTTP, PostgreSQL и фоновых воркеров из предыдущих лабораторных работ.
+
+Логирование выполняется через `log/slog` в формате JSON с добавлением `trace_id` и `span_id` при наличии контекста трассировки.
+
+Адреса локальных интерфейсов:
+
+| Компонент        | Адрес                  |
+|------------------|------------------------|
+| Grafana          | http://localhost:24300 |
+| Jaeger           | http://localhost:24686 |
+| Prometheus       | http://localhost:24909 |
+| Redpanda Console | http://localhost:24081 |
+
+## Тестирование
+
 ```bash
-KEY=$(cat /proc/sys/kernel/random/uuid)
-DRIVER=$(cat /proc/sys/kernel/random/uuid)
-BODY="{\"user_id\":\"5cb72c04-7650-45c9-a79b-bcdba0631e0c\",\"driver_id\":\"$DRIVER\",\"start_point\":{\"latitude\":1,\"longitude\":1},\"end_point\":{\"latitude\":2,\"longitude\":2},\"price\":100}"
-
-# 201
-curl -sS -X POST localhost:8080/api/v1/trips -H 'content-type: application/json' -H "Idempotency-Key: $KEY" -d "$BODY" | jq .id
-
-# 200, тот же id
-curl -sS -X POST localhost:8080/api/v1/trips -H 'content-type: application/json' -H "Idempotency-Key: $KEY" -d "$BODY" | jq .id
+make generate
+make lint
+make test
 ```
 
-### `/ready` при недоступной БД
+Unit-тесты покрывают доменную логику, usecase, gRPC-обработчики, конвертацию Protobuf, маппинг ошибок, формирование Kafka-событий, обработку команд, идемпотентность и управление потоковыми подписками.
+
+Для запуска интеграционного теста Kafka необходимо запущенное окружение `tripgoctl`, применённые миграции и работающий сервис.
 
 ```bash
-tripgoctl environment stop
-curl -i -sS localhost:8080/ready    # 503
-curl -i -sS localhost:8080/health   # 200
-tripgoctl environment start
-curl -i -sS localhost:8080/ready    # 200
+set -a
+source .env
+set +a
+
+go test -tags=integration -race -count=1 -v \
+  ./internal/infra/kafka \
+  -run '^TestKafkaToPostgres$'
 ```
 
-## Откат миграций
+Интеграционный тест проверяет создание поездки через реальный брокер, повторную доставку команды, отправку ошибочного сообщения в DLQ и успешную обработку следующей команды.
 
-```bash
-make migrate-down   # откатит последнюю
-make migrate-status # проверить
-make migrate        # накатить заново
-```
+## Graceful Shutdown
+
+При получении сигнала завершения сервис останавливает HTTP- и gRPC-серверы, закрывает потоковые подписки, завершает работу Consumer и фоновых воркеров, освобождает соединения с Kafka, Push Service и PostgreSQL.
