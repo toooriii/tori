@@ -23,3 +23,7 @@ type (
 		Cancel(tripID uuid.UUID) bool
 	}
 )
+
+type positionPublisher interface {
+	Publish(p model.Position)
+}

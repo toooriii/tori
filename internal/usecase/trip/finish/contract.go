@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/toooriii/tori/internal/domain/event"
 	"github.com/toooriii/tori/internal/model"
 )
 
@@ -20,5 +21,16 @@ type (
 
 	txManager interface {
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
+	}
+
+	eventPublisher interface {
+		PublishTripCompleted(
+			ctx context.Context,
+			e event.TripCompletedEvent,
+		) error
+	}
+
+	subscriptionCloser interface {
+		Finish(tripID uuid.UUID)
 	}
 )

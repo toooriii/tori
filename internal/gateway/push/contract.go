@@ -1,118 +1,179 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/toooriii/tori/internal/generated/push/v1"
 )
-
-type Kind string
-
-const (
-	KindRequestPosition Kind = "REQUEST_POSITION"
-)
-
-type Request struct {
-	RequestID   uuid.UUID         `json:"request_id"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-	Kind        Kind              `json:"kind"`
-	Title       string            `json:"title,omitempty"`
-	Body        string            `json:"body,omitempty"`
-	Data        map[string]string `json:"data,omitempty"`
-}
 
 type Client struct {
-	baseURL string
-	http    *http.Client
+	conn     *grpc.ClientConn
+	client   pushv1.PushServiceClient
+	timeout  time.Duration
+	duration metric.Float64Histogram
 }
 
-func New(baseURL string, timeout time.Duration) *Client {
+func New(addr string, timeout time.Duration) (*Client, error) {
+	conn, err := grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
+	}
+
+	duration, err := otel.Meter("trip-service/push").
+		Float64Histogram(
+			"rpc.client.duration",
+			metric.WithUnit("s"),
+		)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
 	return &Client{
-		baseURL: baseURL,
-		http: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        100,
-				MaxIdleConnsPerHost: 10,
-				IdleConnTimeout:     90 * time.Second,
-			},
+		conn:     conn,
+		client:   pushv1.NewPushServiceClient(conn),
+		timeout:  timeout,
+		duration: duration,
+	}, nil
+}
+
+func (c *Client) SendRequestPosition(
+	ctx context.Context,
+	tripID, driverID uuid.UUID,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	const method = "/tripgo.push.v1.PushService/SendPush"
+
+	ctx, span := otel.Tracer("trip-service/push").Start(
+		ctx,
+		method,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.method", method),
+		),
+	)
+	defer span.End()
+
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+
+	for key, value := range carrier {
+		ctx = metadata.AppendToOutgoingContext(ctx, key, value)
+	}
+
+	start := time.Now()
+
+	_, err := c.client.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.New().String(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data: map[string]string{
+			"trip_id": tripID.String(),
 		},
-	}
-}
+	})
 
-func (c *Client) SendRequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	req := Request{
-		RequestID:   uuid.New(),
-		RecipientID: driverID,
-		Kind:        KindRequestPosition,
-		Data:        map[string]string{"trip_id": tripID.String()},
-	}
-	return c.send(ctx, req)
-}
+	code := status.Code(err)
 
-func (c *Client) send(ctx context.Context, req Request) error {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
-	}
+	c.duration.Record(
+		ctx,
+		time.Since(start).Seconds(),
+		metric.WithAttributes(
+			attribute.String("rpc.method", method),
+			attribute.Int("rpc.grpc.status_code", int(code)),
+		),
+	)
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/push", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	span.SetAttributes(
+		attribute.Int("rpc.grpc.status_code", int(code)),
+	)
 
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("push request: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		_, _ = io.Copy(io.Discard, resp.Body)
+	if err == nil {
 		return nil
 	}
 
-	detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-	switch {
-	case resp.StatusCode >= 500:
-		return &ServerError{StatusCode: resp.StatusCode, Body: string(detail)}
+	span.RecordError(err)
+	span.SetStatus(otelcodes.Error, err.Error())
+
+	switch code {
+	case codes.Unavailable,
+		codes.DeadlineExceeded,
+		codes.Canceled:
+		return fmt.Errorf("push grpc %s: %w", code, err)
+
+	case codes.Internal,
+		codes.Unknown,
+		codes.ResourceExhausted,
+		codes.DataLoss:
+		return &ServerError{
+			StatusCode: code,
+			Body:       err.Error(),
+		}
+
 	default:
-		return &ClientError{StatusCode: resp.StatusCode, Body: string(detail)}
+		return &ClientError{
+			StatusCode: code,
+			Body:       err.Error(),
+		}
 	}
 }
 
 type ServerError struct {
-	StatusCode int
+	StatusCode codes.Code
 	Body       string
 }
 
 func (e *ServerError) Error() string {
-	return fmt.Sprintf("push service server error: status=%d body=%q", e.StatusCode, e.Body)
+	return fmt.Sprintf(
+		"push service server error: code=%s body=%q",
+		e.StatusCode,
+		e.Body,
+	)
 }
 
 type ClientError struct {
-	StatusCode int
+	StatusCode codes.Code
 	Body       string
 }
 
 func (e *ClientError) Error() string {
-	return fmt.Sprintf("push service client error: status=%d body=%q", e.StatusCode, e.Body)
+	return fmt.Sprintf(
+		"push service client error: code=%s body=%q",
+		e.StatusCode,
+		e.Body,
+	)
 }
 
 func IsTransport(err error) bool {
 	var se *ServerError
 	var ce *ClientError
-	return err != nil && !errors.As(err, &se) && !errors.As(err, &ce)
+
+	return err != nil &&
+		!errors.As(err, &se) &&
+		!errors.As(err, &ce)
 }
 
-func (c *Client) CloseIdleConnections() {
-	c.http.CloseIdleConnections()
+func (c *Client) Close() error {
+	return c.conn.Close()
 }

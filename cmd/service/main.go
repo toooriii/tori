@@ -18,6 +18,7 @@ import (
 	"github.com/toooriii/tori/internal/config"
 	"github.com/toooriii/tori/internal/container"
 	api "github.com/toooriii/tori/internal/generated"
+	grpcTransport "github.com/toooriii/tori/internal/grpc"
 	mw "github.com/toooriii/tori/internal/http/middleware"
 	"github.com/toooriii/tori/internal/infra/telemetry"
 )
@@ -59,7 +60,21 @@ func run() error {
 	}
 	defer c.Close()
 
+	grpcServer, grpcHealth, err := grpcTransport.NewTransport(
+		c.GRPCServer, log,
+	)
+	if err != nil {
+		return fmt.Errorf("grpc server: %w", err)
+	}
+
+	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listen: %w", err)
+	}
+	defer grpcListener.Close()
+
 	c.Positions.Start(ctx)
+	c.Consumer.Start(ctx)
 
 	router := chi.NewRouter()
 	router.Use(mw.Recover(log))
@@ -89,40 +104,76 @@ func run() error {
 		BaseContext:       func(net.Listener) context.Context { return context.Background() },
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+
 	go func() {
 		log.Info("http server started", "addr", cfg.HTTPAddr)
-		errCh <- srv.ListenAndServe()
+
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
 	}()
 
+	go func() {
+		log.Info("grpc server started", "addr", cfg.GRPCAddr)
+		errCh <- grpcServer.Serve(grpcListener)
+	}()
+
+	var serverErr error
+
 	select {
-	case err := <-errCh:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("http server: %w", err)
-		}
-		return nil
+	case serverErr = <-errCh:
 	case <-ctx.Done():
 	}
 
 	stop()
-	log.Info("shutting down", "timeout", cfg.ShutdownTimeout.String())
 
-	time.AfterFunc(cfg.ShutdownTimeout, func() {
+	log.Info("shutting down",
+		"timeout", cfg.ShutdownTimeout.String(),
+	)
+
+	forceTimer := time.AfterFunc(cfg.ShutdownTimeout, func() {
 		log.Warn("shutdown timeout exceeded, forcing exit")
 		os.Exit(1)
 	})
+	defer forceTimer.Stop()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(),
+		cfg.ShutdownTimeout,
+	)
 	defer cancel()
+
+	grpcHealth.Shutdown()
+	c.PositionHub.Close()
+
+	grpcDone := make(chan struct{})
+
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcDone)
+	}()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown", "error", err)
 	}
 
+	select {
+	case <-grpcDone:
+	case <-shutdownCtx.Done():
+		grpcServer.Stop()
+		<-grpcDone
+	}
+
+	c.Consumer.Stop(shutdownCtx)
+
 	c.Positions.Stop(shutdownCtx)
 
 	log.Info("stopped")
-	return nil
+
+	return serverErr
 }
 
 type server struct {

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,6 +22,7 @@ type Database struct {
 
 type Config struct {
 	HTTPAddr          string
+	GRPCAddr          string
 	LogLevel          slog.Level
 	ShutdownTimeout   time.Duration
 	ReadTimeout       time.Duration
@@ -30,6 +32,7 @@ type Config struct {
 	Database          Database
 	Telemetry         Telemetry
 	Positions         Positions
+	Kafka             Kafka
 }
 
 type Telemetry struct {
@@ -45,10 +48,18 @@ type Positions struct {
 	StaleAfter    time.Duration
 	Workers       int
 	QueueSize     int
-	PushURL       string
+	PushGRPCAddr  string
 	PushTimeout   time.Duration
 	BatchSize     int
 	PriorityQueue bool
+}
+
+type Kafka struct {
+	Brokers       []string
+	EventsTopic   string
+	CommandsTopic string
+	DLQTopic      string
+	ConsumerGroup string
 }
 
 func Load() (Config, error) {
@@ -56,6 +67,7 @@ func Load() (Config, error) {
 
 	cfg := Config{
 		HTTPAddr:          l.str("HTTP_ADDR", ":8080"),
+		GRPCAddr:          l.str("GRPC_ADDR", ":9091"),
 		ShutdownTimeout:   l.dur("SHUTDOWN_TIMEOUT", 10*time.Second),
 		ReadTimeout:       l.dur("HTTP_READ_TIMEOUT", 10*time.Second),
 		ReadHeaderTimeout: l.dur("HTTP_READ_HEADER_TIMEOUT", 5*time.Second),
@@ -81,10 +93,27 @@ func Load() (Config, error) {
 			StaleAfter:    l.dur("POSITION_STALE_AFTER", 60*time.Second),
 			Workers:       l.int("POSITION_WORKERS", 4),
 			QueueSize:     l.int("POSITION_QUEUE_SIZE", 100),
-			PushURL:       l.required("PUSH_HTTP_URL"),
+			PushGRPCAddr:  l.required("PUSH_GRPC_ADDR"),
 			PushTimeout:   l.dur("PUSH_REQUEST_TIMEOUT", time.Second),
 			BatchSize:     l.int("POSITION_BATCH_SIZE", 100),
 			PriorityQueue: l.bool("POSITION_PRIORITY_QUEUE", false),
+		},
+		Kafka: Kafka{
+			Brokers: strings.Split(
+				l.required("BROKER_BROKERS"), ",",
+			),
+			EventsTopic: l.str(
+				"TRIP_EVENTS_TOPIC", "trip.events.v1",
+			),
+			CommandsTopic: l.str(
+				"TRIP_COMMANDS_TOPIC", "trip.commands.v1",
+			),
+			DLQTopic: l.str(
+				"TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq",
+			),
+			ConsumerGroup: l.str(
+				"CONSUMER_GROUP", "trip-service",
+			),
 		},
 	}
 

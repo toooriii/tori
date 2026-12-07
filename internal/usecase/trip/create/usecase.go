@@ -49,27 +49,14 @@ func New(trips tripRepository, idem idempotencyRepository, tx txManager) *UseCas
 }
 
 func (uc *UseCase) Do(ctx context.Context, in Input) (Output, error) {
-	domainTrip := trip.Trip{
-		ID:        uuid.New(),
-		UserID:    in.UserID,
-		DriverID:  in.DriverID,
-		Start:     trip.Point{Latitude: in.Start.Latitude, Longitude: in.Start.Longitude},
-		End:       trip.Point{Latitude: in.End.Latitude, Longitude: in.End.Longitude},
-		Price:     in.Price,
-		Status:    trip.StatusActive,
-		StartedAt: in.Now.UTC().Truncate(time.Microsecond),
-	}
-	if err := domainTrip.Validate(); err != nil {
+	mt, err := buildTrip(in, uuid.New())
+	if err != nil {
 		return Output{}, err
 	}
-	mt := model.FromDomain(domainTrip)
 
 	if in.Key == nil {
 		if err := uc.tx.Do(ctx, func(ctx context.Context) error {
-			if err := uc.trips.Save(ctx, mt); err != nil {
-				return err
-			}
-			return uc.trips.AddHistory(ctx, mt.ID, nil, string(trip.StatusActive), "trip created")
+			return uc.saveTrip(ctx, mt)
 		}); err != nil {
 			return Output{}, err
 		}
@@ -87,10 +74,8 @@ func (uc *UseCase) Do(ctx context.Context, in Input) (Output, error) {
 		if err := uc.idem.Save(ctx, *in.Key, hash, mt.ID); err != nil {
 			return err
 		}
-		if err := uc.trips.Save(ctx, mt); err != nil {
-			return err
-		}
-		return uc.trips.AddHistory(ctx, mt.ID, nil, string(trip.StatusActive), "trip created")
+
+		return uc.saveTrip(ctx, mt)
 	})
 
 	switch {
@@ -128,4 +113,46 @@ func hashBody(raw []byte) (string, error) {
 	}
 	sum := sha256.Sum256(canon)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func buildTrip(in Input, id uuid.UUID) (model.Trip, error) {
+	domainTrip := trip.Trip{
+		ID:       id,
+		UserID:   in.UserID,
+		DriverID: in.DriverID,
+		Start: trip.Point{
+			Latitude:  in.Start.Latitude,
+			Longitude: in.Start.Longitude,
+		},
+		End: trip.Point{
+			Latitude:  in.End.Latitude,
+			Longitude: in.End.Longitude,
+		},
+		Price:     in.Price,
+		Status:    trip.StatusActive,
+		StartedAt: in.Now.UTC().Truncate(time.Microsecond),
+	}
+
+	if err := domainTrip.Validate(); err != nil {
+		return model.Trip{}, err
+	}
+
+	return model.FromDomain(domainTrip), nil
+}
+
+func (uc *UseCase) saveTrip(
+	ctx context.Context,
+	mt model.Trip,
+) error {
+	if err := uc.trips.Save(ctx, mt); err != nil {
+		return err
+	}
+
+	return uc.trips.AddHistory(
+		ctx,
+		mt.ID,
+		nil,
+		string(trip.StatusActive),
+		"trip created",
+	)
 }

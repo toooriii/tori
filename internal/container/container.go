@@ -10,17 +10,28 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/toooriii/tori/internal/config"
+	"github.com/toooriii/tori/internal/consumer/tripcommands"
 	"github.com/toooriii/tori/internal/gateway/push"
+	grpcTransport "github.com/toooriii/tori/internal/grpc"
+	grpcCreate "github.com/toooriii/tori/internal/grpc/trip/create"
+	grpcFinish "github.com/toooriii/tori/internal/grpc/trip/finish"
+	grpcGet "github.com/toooriii/tori/internal/grpc/trip/get"
+	grpcAdd "github.com/toooriii/tori/internal/grpc/trip/position/add"
+	grpcList "github.com/toooriii/tori/internal/grpc/trip/position/list"
+	grpcWatch "github.com/toooriii/tori/internal/grpc/trip/position/watch"
 	createHandler "github.com/toooriii/tori/internal/http/trip/create"
 	finishHandler "github.com/toooriii/tori/internal/http/trip/finish"
 	getHandler "github.com/toooriii/tori/internal/http/trip/get"
 	positionAddHandler "github.com/toooriii/tori/internal/http/trip/position/add"
 	positionListHandler "github.com/toooriii/tori/internal/http/trip/position/list"
+	"github.com/toooriii/tori/internal/infra/kafka"
 	"github.com/toooriii/tori/internal/infra/postgres"
 	"github.com/toooriii/tori/internal/infra/postgres/transaction"
 	idemRepo "github.com/toooriii/tori/internal/repository/idempotency"
 	posRepo "github.com/toooriii/tori/internal/repository/position"
+	commandRepo "github.com/toooriii/tori/internal/repository/processedcommand"
 	tripRepo "github.com/toooriii/tori/internal/repository/trip"
+	positionStream "github.com/toooriii/tori/internal/stream/positions"
 	createUC "github.com/toooriii/tori/internal/usecase/trip/create"
 	finishUC "github.com/toooriii/tori/internal/usecase/trip/finish"
 	getUC "github.com/toooriii/tori/internal/usecase/trip/get"
@@ -30,9 +41,10 @@ import (
 )
 
 type Container struct {
-	Log  *slog.Logger
-	Pool *pgxpool.Pool
-	Tx   *transaction.Manager
+	Log         *slog.Logger
+	Pool        *pgxpool.Pool
+	Tx          *transaction.Manager
+	PositionHub *positionStream.Hub
 
 	CreateTrip         *createHandler.Handler
 	GetTrip            *getHandler.Handler
@@ -44,6 +56,9 @@ type Container struct {
 	Positions *positions.Component
 
 	PushClient *push.Client
+	GRPCServer *grpcTransport.Server
+	Producer   *kafka.Producer
+	Consumer   *kafka.Consumer
 }
 
 type tickerAdapter struct {
@@ -68,8 +83,16 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 	trips := tripRepo.New(tx)
 	idem := idemRepo.New(tx)
 	positionsRepo := posRepo.New(tx)
+	processedCommands := commandRepo.New(tx)
 
-	pushClient := push.New(cfg.Positions.PushURL, cfg.Positions.PushTimeout)
+	pushClient, err := push.New(
+		cfg.Positions.PushGRPCAddr,
+		cfg.Positions.PushTimeout,
+	)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("push client: %w", err)
+	}
 
 	positionsComponent, err := positions.New(
 		cfg.Positions,
@@ -79,14 +102,56 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 		newTicker,
 	)
 	if err != nil {
+		_ = pushClient.Close()
 		pool.Close()
 		return nil, fmt.Errorf("positions component: %w", err)
 	}
 
+	producer, err := kafka.NewProducer(
+		cfg.Kafka.Brokers,
+		cfg.Kafka.EventsTopic,
+		log,
+	)
+	if err != nil {
+		_ = pushClient.Close()
+		pool.Close()
+		return nil, fmt.Errorf("kafka producer: %w", err)
+	}
+
 	create := createUC.New(trips, idem, tx)
+	commandUC := createUC.NewCommand(
+		create,
+		processedCommands,
+	)
+
+	commandHandler := tripcommands.New(commandUC)
+
+	consumer, err := kafka.NewConsumer(
+		cfg.Kafka.Brokers,
+		cfg.Kafka.CommandsTopic,
+		cfg.Kafka.ConsumerGroup,
+		cfg.Kafka.DLQTopic,
+		commandHandler,
+		producer,
+		log,
+	)
+	if err != nil {
+		producer.Close()
+		_ = pushClient.Close()
+		pool.Close()
+
+		return nil, fmt.Errorf("kafka consumer: %w", err)
+	}
+	hub := positionStream.New(32)
+
 	get := getUC.New(trips)
-	finish := finishUC.New(trips, tx)
-	posAdd := positionAddUC.New(positionsRepo, tx, positionsComponent)
+	finish := finishUC.New(trips, tx, producer, hub)
+	posAdd := positionAddUC.New(
+		positionsRepo,
+		tx,
+		positionsComponent,
+		hub,
+	)
 	posList := positionListUC.New(trips, positionsRepo)
 
 	return &Container{
@@ -101,13 +166,35 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 		Ping:               pool.Ping,
 		Positions:          positionsComponent,
 		PushClient:         pushClient,
+		Producer:           producer,
+		Consumer:           consumer,
+		PositionHub:        hub,
+		GRPCServer: grpcTransport.New(
+			grpcCreate.New(create),
+			grpcGet.New(get),
+			grpcFinish.New(finish),
+			grpcAdd.New(posAdd),
+			grpcList.New(posList),
+			grpcWatch.New(get, hub),
+		),
 	}, nil
 }
 
 func (c *Container) Close() {
-	if c.PushClient != nil {
-		c.PushClient.CloseIdleConnections()
+	if c.Consumer != nil {
+		c.Consumer.Close()
 	}
+
+	if c.Producer != nil {
+		c.Producer.Close()
+	}
+
+	if c.PushClient != nil {
+		if err := c.PushClient.Close(); err != nil {
+			c.Log.Error("close push client", "error", err)
+		}
+	}
+
 	if c.Pool != nil {
 		c.Pool.Close()
 	}

@@ -27,10 +27,21 @@ type UseCase struct {
 	positions positionRepository
 	tx        txManager
 	canceller queueCanceller
+	publisher positionPublisher
 }
 
-func New(positions positionRepository, tx txManager, canceller queueCanceller) *UseCase {
-	return &UseCase{positions: positions, tx: tx, canceller: canceller}
+func New(
+	positions positionRepository,
+	tx txManager,
+	canceller queueCanceller,
+	publisher positionPublisher,
+) *UseCase {
+	return &UseCase{
+		positions: positions,
+		tx:        tx,
+		canceller: canceller,
+		publisher: publisher,
+	}
 }
 
 func (uc *UseCase) Do(ctx context.Context, in Input) (Output, error) {
@@ -59,6 +70,9 @@ func (uc *UseCase) Do(ctx context.Context, in Input) (Output, error) {
 
 	mt.ID = id
 	positionsSaved.Add(ctx, 1)
+
+	uc.publisher.Publish(mt)
+
 	return Output{Position: mt}, nil
 }
 
