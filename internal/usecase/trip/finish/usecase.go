@@ -22,20 +22,20 @@ var tripsCompleted, _ = otel.Meter("trip-service/usecase").Int64Counter(
 type UseCase struct {
 	trips         tripRepository
 	tx            txManager
-	publisher     eventPublisher
+	outbox        outboxRepository
 	subscriptions subscriptionCloser
 }
 
 func New(
 	trips tripRepository,
 	tx txManager,
-	publisher eventPublisher,
+	outbox outboxRepository,
 	subscriptions subscriptionCloser,
 ) *UseCase {
 	return &UseCase{
 		trips:         trips,
 		tx:            tx,
-		publisher:     publisher,
+		outbox:        outbox,
 		subscriptions: subscriptions,
 	}
 }
@@ -65,39 +65,41 @@ func (uc *UseCase) Do(
 
 		from := string(trip.StatusActive)
 
-		return uc.trips.AddHistory(
+		if err := uc.trips.AddHistory(
 			ctx,
 			out.ID,
 			&from,
 			string(trip.StatusCompleted),
 			"trip finished",
-		)
+		); err != nil {
+			return err
+		}
+
+		finishedAt := now.UTC()
+		if out.FinishedAt != nil {
+			finishedAt = out.FinishedAt.UTC()
+		}
+
+		e := event.TripCompletedEvent{
+			EventID:    uuid.New(),
+			EventType:  event.TripCompletedType,
+			TripID:     out.ID,
+			UserID:     out.UserID,
+			DriverID:   out.DriverID,
+			Price:      out.Price,
+			StartedAt:  out.StartedAt.UTC(),
+			FinishedAt: finishedAt,
+			OccurredAt: now.UTC(),
+		}
+
+		return uc.outbox.Save(ctx, e)
 	})
 	if err != nil {
-		return out, err
+		return model.Trip{}, err
 	}
 
 	tripsCompleted.Add(ctx, 1)
 	uc.subscriptions.Finish(id)
-
-	finishedAt := now.UTC()
-	if out.FinishedAt != nil {
-		finishedAt = out.FinishedAt.UTC()
-	}
-
-	e := event.TripCompletedEvent{
-		EventID:    uuid.New(),
-		EventType:  event.TripCompletedType,
-		TripID:     out.ID,
-		UserID:     out.UserID,
-		DriverID:   out.DriverID,
-		Price:      out.Price,
-		StartedAt:  out.StartedAt.UTC(),
-		FinishedAt: finishedAt,
-		OccurredAt: time.Now().UTC(),
-	}
-
-	_ = uc.publisher.PublishTripCompleted(ctx, e)
 
 	return out, nil
 }

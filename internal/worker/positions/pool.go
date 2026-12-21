@@ -75,6 +75,10 @@ func (p *pool) handle(workerID int, j Job) {
 	switch {
 	case err == nil:
 		p.metrics.request(ctx, "ok", dur)
+	case errors.Is(err, push.ErrRateLimited):
+		p.metrics.request(ctx, "rate_limited", dur)
+	case errors.Is(err, push.ErrCircuitOpen):
+		p.metrics.request(ctx, "circuit_open", dur)
 	case push.IsTransport(err):
 		p.metrics.request(ctx, "transport_error", dur)
 		p.log.WarnContext(ctx, "push request failed", "worker", workerID,

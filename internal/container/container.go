@@ -28,6 +28,7 @@ import (
 	"github.com/toooriii/tori/internal/infra/postgres"
 	"github.com/toooriii/tori/internal/infra/postgres/transaction"
 	idemRepo "github.com/toooriii/tori/internal/repository/idempotency"
+	outboxRepo "github.com/toooriii/tori/internal/repository/outbox"
 	posRepo "github.com/toooriii/tori/internal/repository/position"
 	commandRepo "github.com/toooriii/tori/internal/repository/processedcommand"
 	tripRepo "github.com/toooriii/tori/internal/repository/trip"
@@ -37,6 +38,7 @@ import (
 	getUC "github.com/toooriii/tori/internal/usecase/trip/get"
 	positionAddUC "github.com/toooriii/tori/internal/usecase/trip/position/add"
 	positionListUC "github.com/toooriii/tori/internal/usecase/trip/position/list"
+	outboxWorker "github.com/toooriii/tori/internal/worker/outbox"
 	"github.com/toooriii/tori/internal/worker/positions"
 )
 
@@ -59,6 +61,7 @@ type Container struct {
 	GRPCServer *grpcTransport.Server
 	Producer   *kafka.Producer
 	Consumer   *kafka.Consumer
+	Outbox     *outboxWorker.Publisher
 }
 
 type tickerAdapter struct {
@@ -84,10 +87,15 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 	idem := idemRepo.New(tx)
 	positionsRepo := posRepo.New(tx)
 	processedCommands := commandRepo.New(tx)
+	outboxEvents := outboxRepo.New(tx)
 
 	pushClient, err := push.New(
 		cfg.Positions.PushGRPCAddr,
 		cfg.Positions.PushTimeout,
+		cfg.Positions.Retry,
+		cfg.Positions.RateLimitRPS,
+		cfg.Positions.RateLimitBurst,
+		cfg.Positions.Breaker,
 	)
 	if err != nil {
 		pool.Close()
@@ -111,6 +119,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 		cfg.Kafka.Brokers,
 		cfg.Kafka.EventsTopic,
 		log,
+		cfg.Positions.Retry,
 	)
 	if err != nil {
 		_ = pushClient.Close()
@@ -118,7 +127,24 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 		return nil, fmt.Errorf("kafka producer: %w", err)
 	}
 
+	outboxPublisher, err := outboxWorker.New(
+		outboxEvents,
+		tx,
+		producer,
+		cfg.Outbox,
+		cfg.Positions.Retry,
+		log,
+	)
+	if err != nil {
+		producer.Close()
+		_ = pushClient.Close()
+		pool.Close()
+
+		return nil, fmt.Errorf("outbox publisher: %w", err)
+	}
+
 	create := createUC.New(trips, idem, tx)
+
 	commandUC := createUC.NewCommand(
 		create,
 		processedCommands,
@@ -142,16 +168,25 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 
 		return nil, fmt.Errorf("kafka consumer: %w", err)
 	}
+
 	hub := positionStream.New(32)
 
 	get := getUC.New(trips)
-	finish := finishUC.New(trips, tx, producer, hub)
+
+	finish := finishUC.New(
+		trips,
+		tx,
+		outboxEvents,
+		hub,
+	)
+
 	posAdd := positionAddUC.New(
 		positionsRepo,
 		tx,
 		positionsComponent,
 		hub,
 	)
+
 	posList := positionListUC.New(trips, positionsRepo)
 
 	return &Container{
@@ -169,6 +204,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Container, 
 		Producer:           producer,
 		Consumer:           consumer,
 		PositionHub:        hub,
+		Outbox:             outboxPublisher,
 		GRPCServer: grpcTransport.New(
 			grpcCreate.New(create),
 			grpcGet.New(get),

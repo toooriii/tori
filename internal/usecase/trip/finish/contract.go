@@ -23,11 +23,8 @@ type (
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
 	}
 
-	eventPublisher interface {
-		PublishTripCompleted(
-			ctx context.Context,
-			e event.TripCompletedEvent,
-		) error
+	outboxRepository interface {
+		Save(ctx context.Context, e event.TripCompletedEvent) error
 	}
 
 	subscriptionCloser interface {

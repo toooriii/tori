@@ -68,7 +68,7 @@ func (p *Producer) PublishDLQ(
 		Headers: headers,
 	}
 
-	err := p.client.ProduceSync(ctx, record).FirstErr()
+	err := p.produceWithRetry(ctx, record)
 
 	p.duration.Record(
 		ctx,

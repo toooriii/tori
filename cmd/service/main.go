@@ -75,6 +75,12 @@ func run() error {
 
 	c.Positions.Start(ctx)
 	c.Consumer.Start(ctx)
+	outboxDone := make(chan struct{})
+
+	go func() {
+		defer close(outboxDone)
+		c.Outbox.Run(ctx)
+	}()
 
 	router := chi.NewRouter()
 	router.Use(mw.Recover(log))
@@ -170,6 +176,7 @@ func run() error {
 	c.Consumer.Stop(shutdownCtx)
 
 	c.Positions.Stop(shutdownCtx)
+	<-outboxDone
 
 	log.Info("stopped")
 

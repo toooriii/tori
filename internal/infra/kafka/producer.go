@@ -3,10 +3,12 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -16,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/toooriii/tori/internal/domain/event"
+	"github.com/toooriii/tori/internal/infra/retry"
 )
 
 type Producer struct {
@@ -24,17 +27,19 @@ type Producer struct {
 	log       *slog.Logger
 	published metric.Int64Counter
 	duration  metric.Float64Histogram
+	retry     retry.Runner
 }
 
 func NewProducer(
 	brokers []string,
 	topic string,
 	log *slog.Logger,
+	policy retry.Policy,
 ) (*Producer, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
-		kgo.RecordDeliveryTimeout(3*time.Second),
+		kgo.RecordDeliveryTimeout(time.Second),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka producer: %w", err)
@@ -66,6 +71,7 @@ func NewProducer(
 		log:       log,
 		published: published,
 		duration:  duration,
+		retry:     retry.Runner{Policy: policy},
 	}, nil
 }
 
@@ -73,10 +79,7 @@ func (p *Producer) PublishTripCompleted(
 	ctx context.Context,
 	e event.TripCompletedEvent,
 ) error {
-	ctx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		3*time.Second,
-	)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	ctx, span := otel.Tracer("trip-service/kafka").Start(
@@ -129,49 +132,49 @@ func (p *Producer) publish(
 	ctx context.Context,
 	e event.TripCompletedEvent,
 ) error {
-	body, err := json.Marshal(e)
+	record, err := buildEventRecord(ctx, p.topic, e)
 	if err != nil {
-		return fmt.Errorf("marshal trip event: %w", err)
+		return err
 	}
 
-	record := &kgo.Record{
-		Topic: p.topic,
-		Key:   []byte(e.TripID.String()),
-		Value: body,
-		Headers: []kgo.RecordHeader{
-			{
-				Key:   "event_type",
-				Value: []byte(e.EventType),
-			},
-			{
-				Key:   "event_id",
-				Value: []byte(e.EventID.String()),
-			},
-			{
-				Key:   "content-type",
-				Value: []byte("application/json"),
-			},
+	return p.produceWithRetry(ctx, record)
+}
+
+func (p *Producer) produceWithRetry(
+	ctx context.Context,
+	record *kgo.Record,
+) error {
+	return p.retry.Do(
+		ctx,
+		func(err error) retry.Decision {
+			return retry.Decision{
+				Retry: kerr.IsRetriable(err) ||
+					errors.Is(err, kgo.ErrRecordTimeout) ||
+					errors.Is(err, context.DeadlineExceeded),
+			}
 		},
-	}
+		func(ctx context.Context, _ int) error {
+			r := &kgo.Record{
+				Topic:   record.Topic,
+				Key:     record.Key,
+				Value:   record.Value,
+				Headers: record.Headers,
+			}
 
-	carrier := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(ctx, carrier)
+			result := make(chan error, 1)
 
-	for key, value := range carrier {
-		record.Headers = append(
-			record.Headers,
-			kgo.RecordHeader{
-				Key:   key,
-				Value: []byte(value),
-			},
-		)
-	}
+			p.client.Produce(ctx, r, func(_ *kgo.Record, err error) {
+				result <- err
+			})
 
-	if err := p.client.ProduceSync(ctx, record).FirstErr(); err != nil {
-		return fmt.Errorf("publish kafka record: %w", err)
-	}
-
-	return nil
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case err := <-result:
+				return err
+			}
+		},
+	)
 }
 
 func buildEventRecord(
