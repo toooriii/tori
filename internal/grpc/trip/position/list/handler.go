@@ -4,8 +4,6 @@ import (
 	"context"
 
 	"github.com/google/uuid"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	tripv1 "github.com/toooriii/tori/internal/generated/trip/v1"
 	"github.com/toooriii/tori/internal/grpc/convert"
@@ -14,7 +12,11 @@ import (
 )
 
 type useCase interface {
-	Do(ctx context.Context, id uuid.UUID) ([]model.Position, error)
+	DoFiltered(
+		ctx context.Context,
+		id uuid.UUID,
+		filter model.PositionFilter,
+	) ([]model.Position, error)
 }
 
 type Handler struct {
@@ -34,13 +36,29 @@ func (h *Handler) ListPositions(
 		return nil, err
 	}
 
-	if req.GetFrom() != nil || req.GetTo() != nil || req.GetLimit() != 0 {
-		return nil, status.Error(
-			codes.InvalidArgument, "position filters are not supported yet",
-		)
+	filter := model.PositionFilter{
+		Limit: req.GetLimit(),
 	}
 
-	out, err := h.uc.Do(ctx, id)
+	if req.GetFrom() != nil {
+		from, err := convert.Time(req.GetFrom())
+		if err != nil {
+			return nil, err
+		}
+
+		filter.From = &from
+	}
+
+	if req.GetTo() != nil {
+		to, err := convert.Time(req.GetTo())
+		if err != nil {
+			return nil, err
+		}
+
+		filter.To = &to
+	}
+
+	out, err := h.uc.DoFiltered(ctx, id, filter)
 	if err != nil {
 		return nil, domainerror.ToGRPC(err)
 	}

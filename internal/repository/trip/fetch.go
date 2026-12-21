@@ -17,8 +17,10 @@ import (
 
 var tripColumns = []string{
 	"id", "user_id", "driver_id",
-	"start_latitude", "start_longitude", "end_latitude", "end_longitude",
-	"price", "status", "started_at", "finished_at",
+	"start_latitude", "start_longitude",
+	"end_latitude", "end_longitude",
+	"price", "status", "started_at",
+	"finished_at", "last_position_at",
 }
 
 func (r *TripRepository) Get(ctx context.Context, id uuid.UUID) (model.Trip, error) {

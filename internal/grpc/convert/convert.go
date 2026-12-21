@@ -99,10 +99,11 @@ func Trip(t model.Trip) *tripv1.Trip {
 			Latitude:  t.End.Latitude,
 			Longitude: t.End.Longitude,
 		},
-		Price:      t.Price,
-		Status:     s,
-		StartedAt:  Timestamp(t.StartedAt),
-		FinishedAt: OptionalTimestamp(t.FinishedAt),
+		Price:          t.Price,
+		Status:         s,
+		StartedAt:      Timestamp(t.StartedAt),
+		FinishedAt:     OptionalTimestamp(t.FinishedAt),
+		LastPositionAt: OptionalTimestamp(t.LastPositionAt),
 	}
 }
 

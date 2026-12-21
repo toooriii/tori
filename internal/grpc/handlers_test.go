@@ -68,13 +68,20 @@ func (s addStub) Do(
 }
 
 type listStub struct {
-	out []model.Position
-	err error
+	out   []model.Position
+	err   error
+	check func(uuid.UUID, model.PositionFilter)
 }
 
-func (s listStub) Do(
-	_ context.Context, _ uuid.UUID,
+func (s listStub) DoFiltered(
+	_ context.Context,
+	id uuid.UUID,
+	filter model.PositionFilter,
 ) ([]model.Position, error) {
+	if s.check != nil {
+		s.check(id, filter)
+	}
+
 	return s.out, s.err
 }
 
@@ -259,4 +266,77 @@ func TestHandlersInvalidRequest(t *testing.T) {
 	_, err = grpcList.New(listStub{}).
 		ListPositions(ctx, &tripv1.ListPositionsRequest{})
 	checkCode(t, err, codes.InvalidArgument)
+}
+
+func TestListPositionsFilters(t *testing.T) {
+	ctx := context.Background()
+	id := uuid.New()
+
+	from := time.Now().UTC().Truncate(time.Second)
+	to := from.Add(time.Hour)
+
+	called := false
+
+	h := grpcList.New(listStub{
+		check: func(gotID uuid.UUID, filter model.PositionFilter) {
+			called = true
+
+			if gotID != id {
+				t.Fatal("unexpected trip id")
+			}
+
+			if filter.From == nil || !filter.From.Equal(from) {
+				t.Fatal("unexpected from")
+			}
+
+			if filter.To == nil || !filter.To.Equal(to) {
+				t.Fatal("unexpected to")
+			}
+
+			if filter.Limit != 10 {
+				t.Fatal("unexpected limit")
+			}
+		},
+	})
+
+	_, err := h.ListPositions(ctx, &tripv1.ListPositionsRequest{
+		TripId: id.String(),
+		From:   timestamppb.New(from),
+		To:     timestamppb.New(to),
+		Limit:  10,
+	})
+
+	checkCode(t, err, codes.OK)
+
+	if !called {
+		t.Fatal("usecase was not called")
+	}
+}
+
+func TestGetTripLastPositionAt(t *testing.T) {
+	ctx := context.Background()
+	id := uuid.New()
+	now := time.Now().UTC()
+
+	h := grpcGet.New(getStub{
+		out: model.Trip{
+			ID:             id,
+			Status:         trip.StatusActive,
+			LastPositionAt: &now,
+		},
+	})
+
+	out, err := h.GetTrip(ctx, &tripv1.GetTripRequest{
+		TripId: id.String(),
+	})
+
+	checkCode(t, err, codes.OK)
+
+	if out.GetLastPositionAt() == nil {
+		t.Fatal("last_position_at is missing")
+	}
+
+	if !out.GetLastPositionAt().AsTime().Equal(now) {
+		t.Fatal("unexpected last_position_at")
+	}
 }

@@ -19,21 +19,26 @@ import (
 	"github.com/toooriii/tori/internal/consumer/tripcommands"
 )
 
+const maxPollRecords = 32
+
 type commandHandler interface {
 	Handle(ctx context.Context, body []byte) (string, error)
 }
 
 type Consumer struct {
-	client   *kgo.Client
-	handler  commandHandler
-	producer *Producer
-	dlqTopic string
-	log      *slog.Logger
-	consumed metric.Int64Counter
-	cancel   context.CancelFunc
-	done     chan struct{}
-	group    string
-	lag      metric.Int64Gauge
+	client    *kgo.Client
+	handler   commandHandler
+	producer  *Producer
+	dlqTopic  string
+	log       *slog.Logger
+	consumed  metric.Int64Counter
+	cancel    context.CancelFunc
+	done      chan struct{}
+	group     string
+	lag       metric.Int64Gauge
+	workersMu sync.Mutex
+	workersWG sync.WaitGroup
+	workers   map[partitionKey]*partitionWorker
 }
 
 func NewConsumer(
@@ -45,6 +50,16 @@ func NewConsumer(
 	producer *Producer,
 	log *slog.Logger,
 ) (*Consumer, error) {
+	c := &Consumer{
+		handler:  handler,
+		producer: producer,
+		dlqTopic: dlqTopic,
+		log:      log,
+		done:     make(chan struct{}),
+		group:    group,
+		workers:  make(map[partitionKey]*partitionWorker),
+	}
+
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumeTopics(topic),
@@ -52,6 +67,9 @@ func NewConsumer(
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.OnPartitionsRevoked(c.revokePartitions),
+		kgo.OnPartitionsLost(c.revokePartitions),
+		kgo.FetchMaxWait(250*time.Millisecond),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
@@ -77,17 +95,11 @@ func NewConsumer(
 		return nil, err
 	}
 
-	return &Consumer{
-		client:   client,
-		handler:  handler,
-		producer: producer,
-		dlqTopic: dlqTopic,
-		log:      log,
-		consumed: consumed,
-		done:     make(chan struct{}),
-		group:    group,
-		lag:      lag,
-	}, nil
+	c.client = client
+	c.consumed = consumed
+	c.lag = lag
+
+	return c, nil
 }
 
 func (c *Consumer) Start(ctx context.Context) {
@@ -117,12 +129,17 @@ func (c *Consumer) Start(ctx context.Context) {
 func (c *Consumer) run(ctx context.Context) {
 	c.log.Info("kafka consumer started")
 
-	for ctx.Err() == nil {
-		fetches := c.client.PollRecords(ctx, 32)
+	defer func() {
+		c.stopPartitionWorkers()
+		c.log.Info("kafka consumer stopped")
+	}()
 
-		if ctx.Err() != nil {
+	for ctx.Err() == nil {
+		fetches := c.client.PollRecords(ctx, maxPollRecords)
+
+		if ctx.Err() != nil || fetches.IsClientClosed() {
 			c.client.AllowRebalance()
-			break
+			return
 		}
 
 		for _, fetchErr := range fetches.Errors() {
@@ -133,67 +150,9 @@ func (c *Consumer) run(ctx context.Context) {
 			)
 		}
 
-		var wg sync.WaitGroup
-
-		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			if len(p.Records) == 0 {
-				return
-			}
-
-			wg.Add(1)
-
-			go func(p kgo.FetchTopicPartition) {
-				defer wg.Done()
-
-				c.processPartition(ctx, p)
-			}(p)
-		})
-
-		wg.Wait()
+		fetches.EachPartition(c.dispatch)
 
 		c.client.AllowRebalance()
-
-		if len(fetches.Errors()) > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-			}
-		}
-	}
-
-	c.log.Info("kafka consumer stopped")
-}
-
-func (c *Consumer) processPartition(
-	ctx context.Context,
-	p kgo.FetchTopicPartition,
-) {
-	for _, record := range p.Records {
-		if ctx.Err() != nil {
-			return
-		}
-
-		if err := c.processRecord(ctx, record); err != nil {
-			c.log.ErrorContext(ctx, "kafka processing interrupted",
-				"topic", record.Topic,
-				"partition", record.Partition,
-				"offset", record.Offset,
-				"error", err,
-			)
-
-			c.client.SetOffsets(
-				map[string]map[int32]kgo.EpochOffset{
-					record.Topic: {
-						record.Partition: {
-							Epoch:  record.LeaderEpoch,
-							Offset: record.Offset,
-						},
-					},
-				},
-			)
-
-			return
-		}
 	}
 }
 
@@ -202,7 +161,7 @@ func (c *Consumer) processRecord(
 	record *kgo.Record,
 ) error {
 	ctx, cancel := context.WithTimeout(
-		context.WithoutCancel(parent),
+		parent,
 		8*time.Second,
 	)
 	defer cancel()
@@ -301,5 +260,10 @@ func (c *Consumer) Stop(ctx context.Context) {
 }
 
 func (c *Consumer) Close() {
+	if c.cancel != nil {
+		c.cancel()
+		<-c.done
+	}
+
 	c.client.CloseAllowingRebalance()
 }

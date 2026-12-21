@@ -15,6 +15,8 @@ import (
 	"github.com/toooriii/tori/internal/domain/trip"
 	"github.com/toooriii/tori/internal/infra/postgres"
 	"github.com/toooriii/tori/internal/infra/postgres/transaction"
+	"github.com/toooriii/tori/internal/model"
+	posRepo "github.com/toooriii/tori/internal/repository/position"
 	repo "github.com/toooriii/tori/internal/repository/trip"
 )
 
@@ -136,3 +138,73 @@ func TestStale_BatchBoundaryNoDuplicatesNoLoss(t *testing.T) {
 }
 
 func ptr(t time.Time) *time.Time { return &t }
+
+func TestTripPositionFilters(t *testing.T) {
+	r, pool, ctx := setupStale(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	from := now.Add(-2 * time.Minute)
+	to := now.Add(-time.Minute)
+
+	id := insertTrip(
+		t, ctx, pool,
+		now.Add(-time.Hour),
+		&now,
+		trip.StatusActive,
+	)
+
+	got, err := r.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.LastPositionAt == nil ||
+		!got.LastPositionAt.Equal(now) {
+		t.Fatal("incorrect last_position_at")
+	}
+
+	for _, ts := range []time.Time{
+		now.Add(-3 * time.Minute),
+		from,
+		to,
+		now,
+	} {
+		_, err := pool.Exec(ctx, `
+            INSERT INTO trip_positions
+                (trip_id, latitude, longitude, recorded_at)
+            VALUES ($1, 59.9, 30.3, $2)
+        `, id, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	positions := posRepo.New(
+		transaction.New(pool, pgx.ReadCommitted),
+	)
+
+	filter := model.PositionFilter{
+		From: &from,
+		To:   &to,
+	}
+
+	result, err := positions.ListFiltered(ctx, id, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(result) != 2 {
+		t.Fatalf("got %d positions, want 2", len(result))
+	}
+
+	filter.Limit = 1
+
+	result, err = positions.ListFiltered(ctx, id, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(result) != 1 || !result[0].RecordedAt.Equal(from) {
+		t.Fatal("incorrect filtered positions")
+	}
+}
